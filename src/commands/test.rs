@@ -12,6 +12,9 @@ use crate::style::{DIM, GREEN, RED, YELLOW};
 const RUN_ENDPOINT: &str = "/api/v1/tests/run";
 const RESULT_ENDPOINT: &str = "/api/v1/tests/result";
 
+/// 接続断や空応答のまま、実行開始を諦めるまでの秒数 (SPEC §4.11)
+const START_RETRY_SECS: f64 = 30.0;
+
 /// `liminal test`。Unity Test Runner を開始し、完了まで polling して結果を表示する。
 /// exit code: 完了して Passed → 0、それ以外 → 2 (running / idle は失敗ではないので 0)。
 pub(crate) fn run(client: &Client, args: &TestArgs, json_out: bool) -> Result<()> {
@@ -79,19 +82,28 @@ pub(crate) fn run(client: &Client, args: &TestArgs, json_out: bool) -> Result<()
 // 実行開始。DomainReload の最中だと接続断や空応答になるので、短い間だけ再試行する。
 // ここで諦めると「パッケージを更新した直後にテストを回す」が高確率で失敗する。
 fn start_run(client: &Client, req: &Value, args: &TestArgs) -> Result<Value> {
-    let deadline = Instant::now() + Duration::from_secs_f64(args.timeout.min(30.0));
+    let started = Instant::now();
     loop {
         match client.post_value(RUN_ENDPOINT, req) {
             Ok(v) => return Ok(v),
             // 409 (既に実行中) は呼び出し側で扱うのでそのまま返す。
             Err(e) if is_already_running(&e) => return Err(e),
             Err(e) => {
-                if Instant::now() >= deadline {
+                if started.elapsed().as_secs_f64() >= start_limit(&e, args.timeout) {
                     return Err(e);
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
+    }
+}
+
+// 応答待ちの時間切れは、サーバは生きていて Editor のメインスレッドが塞がっているだけなので、完了待ちの上限まで粘る。
+// 先に諦めても、届いた要求は後から処理され、CLI の知らないところでテストが走り出す。
+fn start_limit(e: &anyhow::Error, timeout: f64) -> f64 {
+    match e.downcast_ref::<ureq::Error>() {
+        Some(ureq::Error::Timeout(_)) => timeout,
+        _ => timeout.min(START_RETRY_SECS),
     }
 }
 
@@ -213,4 +225,19 @@ fn exit_for(body: &Value) -> Result<()> {
         return Err(ExecFailure.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 応答待ちの時間切れだけは完了待ちの上限まで粘る() {
+        let busy = ureq::Error::Timeout(ureq::Timeout::Global).into();
+        assert_eq!(start_limit(&busy, 600.0), 600.0);
+
+        let down = ureq::Error::ConnectionFailed.into();
+        assert_eq!(start_limit(&down, 600.0), START_RETRY_SECS);
+        assert_eq!(start_limit(&down, 2.0), 2.0);
+    }
 }
